@@ -727,3 +727,23 @@ body.no-scroll { overflow: hidden; }
   transition: background 0.15s ease;
 }
 #install-btn:hover { background: var(--accent-wash); }
+
+
+/* ---------- Thumbnail vertikal: tidak dipotong, latar buram di sisi ---------- */
+.thumb-bg {
+  display: none;
+  position: absolute;
+  inset: -14px;
+  background-size: cover;
+  background-position: center;
+  filter: blur(14px) brightness(0.55);
+}
+.thumb-wrap.portrait .thumb-bg { display: block; }
+.thumb-wrap.portrait .thumb {
+  position: relative;
+  z-index: 1;
+  object-fit: contain;
+  background: transparent;
+}
+.thumb-wrap.no-thumb .thumb-bg { display: none !important; }
+#video-list li.active .thumb-wrap::after { z-index: 2; }

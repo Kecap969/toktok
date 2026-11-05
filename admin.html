@@ -815,6 +815,21 @@ html, body {
   flex-shrink: 0;
 }
 
+.m-thumb-empty {
+  position: relative;
+  background: linear-gradient(135deg, #2c2530, #1f1a1e);
+}
+.m-thumb-empty::before {
+  content: "";
+  position: absolute;
+  left: 50%;
+  top: 50%;
+  transform: translate(-35%, -50%);
+  border-left: 12px solid rgba(224, 182, 115, 0.55);
+  border-top: 8px solid transparent;
+  border-bottom: 8px solid transparent;
+}
+
 .m-info {
   min-width: 0;
   flex: 1;
@@ -1053,6 +1068,16 @@ const PASSWORD_STORAGE_KEY = "admin:password";
 let pollTimer = null;
 let lastHistory = [];
 let lastWatch = [];
+// Tanda tangan data terakhir yang dirender: kalau tidak berubah, list TIDAK
+// dibangun ulang (polling 2 detik tadinya bikin kedip & seleksi teks hilang).
+let lastWatchSig = "";
+let lastHistorySig = "";
+// Pasangan "session_id|video_id" yang sedang live menurut server (bukan jam
+// perangkat admin, jadi tidak terpengaruh selisih jam).
+let liveWatchKeys = new Set();
+function setLiveKeys(sessions) {
+  liveWatchKeys = new Set((sessions || []).map((s) => `${s.session_id}|${s.video_id}`));
+}
 let currentPassword = null;
 
 // Peta id video -> {id, name, url, thumbnailLink}, diambil dari video-list
@@ -1126,7 +1151,18 @@ function applyNaturalSize(video) {
 function timeAgo(isoString) {
   const seconds = Math.max(0, Math.round((Date.now() - new Date(isoString).getTime()) / 1000));
   if (seconds < 2) return "baru saja";
-  return `${seconds} detik lalu`;
+  if (seconds < 60) return `${seconds} detik lalu`;
+  const minutes = Math.floor(seconds / 60);
+  if (minutes < 60) return `${minutes} menit lalu`;
+  return `${Math.floor(minutes / 60)} jam lalu`;
+}
+
+// Poster preview: pakai thumbnail dari heartbeat, kalau kosong ambil dari daftar
+// video, kalau tetap kosong HAPUS poster lama (jangan sisakan poster video sebelumnya).
+function setPoster(video, s) {
+  const p = s.thumbnail_url || (videoMap.get(s.video_id) || {}).thumbnailLink || "";
+  if (p) video.poster = p;
+  else video.removeAttribute("poster");
 }
 
 async function fetchSessions(password) {
@@ -1196,10 +1232,12 @@ function historyVideoNames(h) {
     if (typeof v === "string") return v;
     return v.video_name || v.name || (videoMap.get(v.video_id) || {}).name || "Video (sudah dihapus)";
   };
-  if (Array.isArray(h.videos)) return h.videos.map(nameOf);
-  if (h.video_name || h.video_id) return [nameOf(h)];
-  if ("video_name" in h || "video_id" in h || "videos" in h) return [];
-  return null;
+  let names = null;
+  if (Array.isArray(h.videos)) names = h.videos.map(nameOf);
+  else if (Array.isArray(h.video_names)) names = h.video_names.map(nameOf);
+  else if (h.video_name || h.video_id) names = [nameOf(h)];
+  else if ("video_name" in h || "video_id" in h || "videos" in h || "video_names" in h) names = [];
+  return names ? [...new Set(names)] : null;
 }
 
 function buildHistoryVideos(h) {
@@ -1227,6 +1265,9 @@ function buildHistoryVideos(h) {
 }
 
 function renderHistory(history) {
+  const sig = JSON.stringify(history) + "#" + videoMap.size;
+  if (sig === lastHistorySig) return;
+  lastHistorySig = sig;
   historyEmpty.classList.toggle("hidden", history.length > 0);
   historyList.innerHTML = "";
   const fragment = document.createDocumentFragment();
@@ -1248,22 +1289,31 @@ function formatWatched(seconds) {
 // Riwayat tontonan dikelompokkan per pengunjung (satu sesi browser): IP +
 // device di atas, lalu daftar video yang ditonton berikut durasinya.
 function renderWatch(rows) {
+  const sig = JSON.stringify(rows) + "#" + [...liveWatchKeys].join(",") + "#" + videoMap.size;
+  if (sig === lastWatchSig) return;
+  lastWatchSig = sig;
+
+  // Kelompokkan per PENGUNJUNG (visitor_id kalau server menyimpannya, kalau tidak
+  // session_id), supaya satu orang dengan beberapa tab tidak terhitung berkali-kali.
+  const keyOf = (r) => r.visitor_id || r.session_id;
   watchEmpty.classList.toggle("hidden", rows.length > 0);
   watchList.innerHTML = "";
   watchSummary.textContent = rows.length
-    ? `${new Set(rows.map((r) => r.session_id)).size} pengunjung · ${rows.length} tontonan`
+    ? `${new Set(rows.map(keyOf)).size} pengunjung · ${rows.length} tontonan`
     : "";
 
   const groups = new Map();
   rows.forEach((r) => {
-    if (!groups.has(r.session_id)) groups.set(r.session_id, []);
-    groups.get(r.session_id).push(r);
+    const k = keyOf(r);
+    if (!groups.has(k)) groups.set(k, []);
+    groups.get(k).push(r);
   });
 
-  const nowMs = Date.now();
+  const ts = (r) => new Date(r.started_at || r.last_seen_at || 0).getTime() || 0;
   const fragment = document.createDocumentFragment();
   for (const items of groups.values()) {
-    const first = items[0]; // baris terbaru (sudah diurutkan dari server)
+    items.sort((x, y) => ts(y) - ts(x)); // terbaru dulu (tidak mengandalkan urutan server)
+    const first = items[0];
     const li = document.createElement("li");
 
     const user = document.createElement("div");
@@ -1271,7 +1321,8 @@ function renderWatch(rows) {
     const ip = document.createElement("span");
     ip.className = "history-ip";
     ip.textContent = first.ip_address || "IP tidak diketahui";
-    const live = nowMs - new Date(first.last_seen_at).getTime() < 15000;
+    // Status dari daftar live server, bukan dari jam perangkat admin.
+    const live = items.some((r) => liveWatchKeys.has(`${r.session_id}|${r.video_id}`));
     const badge = document.createElement("span");
     badge.className = `history-badge ${live ? "online" : "offline"}`;
     badge.textContent = live ? "Menonton" : "Selesai";
@@ -1291,9 +1342,13 @@ function renderWatch(rows) {
       const meta = document.createElement("div");
       meta.className = "watch-video-meta";
       const dur = Number(r.duration_sec) || 0;
-      const pct = dur ? Math.min(100, Math.round(((Number(r.max_position_sec) || 0) / dur) * 100)) : null;
+      // Utamakan angka dari browser viewer (detik yang benar-benar diputar, tanpa
+      // pause/seek) kalau server menyimpannya; kalau tidak, pakai hitungan server.
+      const watchedSec = r.client_watched_sec ?? r.watched_sec;
+      const maxPos = r.client_max_played_sec ?? r.max_position_sec;
+      const pct = dur ? Math.min(100, Math.round(((Number(maxPos) || 0) / dur) * 100)) : null;
       meta.textContent =
-        `${formatDateTime(r.started_at)} · ditonton ${formatWatched(r.watched_sec)}` +
+        `${formatDateTime(r.started_at)} · ditonton ${formatWatched(watchedSec)}` +
         (pct !== null ? ` · sampai ${pct}%` : "");
       item.append(title, meta);
       ul.append(item);
@@ -1318,7 +1373,8 @@ async function clearWatchHistory() {
     });
     const data = await res.json().catch(() => ({}));
     if (!res.ok) throw new Error(data?.error || `HTTP ${res.status}`);
-    const { watch } = await fetchSessions(currentPassword);
+    const { watch, sessions } = await fetchSessions(currentPassword);
+    setLiveKeys(sessions);
     lastWatch = watch;
     renderWatch(watch);
   } catch (err) {
@@ -1372,7 +1428,7 @@ function buildSessionCard(s) {
   video.setAttribute("controlsList", "nodownload noplaybackrate noremoteplayback");
   video.style.pointerEvents = "none";
   video.preload = "metadata";
-  if (s.thumbnail_url) video.poster = s.thumbnail_url;
+  setPoster(video, s);
   // Begitu durasi & dimensi videonya diketahui: loncat ke posisi tonton
   // viewer saat ini, dan sesuaikan ukuran kotak preview dengan rasio aspek
   // asli videonya (bisa potret atau lanskap). Lihat attachPreviewSource().
@@ -1442,7 +1498,7 @@ function updateSessionCard(entry, s) {
     entry.prevCurrentTimeSec = null;
     entry.stalledSinceAt = null;
     entry.updated.textContent = timeAgo(s.updated_at);
-    if (s.thumbnail_url) entry.video.poster = s.thumbnail_url;
+    setPoster(entry.video, s);
     if (!attachPreviewSource(entry.video, s)) {
       entry.video.removeAttribute("src");
       entry.video.load();
@@ -1453,6 +1509,7 @@ function updateSessionCard(entry, s) {
   // Kartu dibuat saat daftar video belum termuat / videonya baru saja
   // ditambahkan -> pasang sumbernya begitu URL-nya sudah diketahui.
   if (!entry.video.getAttribute("src")) attachPreviewSource(entry.video, s);
+  if (!entry.video.getAttribute("poster")) setPoster(entry.video, s);
 
   // Deteksi viewer sedang pause: posisi tonton dari server (current_time_sec)
   // berhenti maju. Heartbeat pengguna cuma update tiap 4 detik sementara
@@ -1542,6 +1599,7 @@ async function poll(password) {
   currentPassword = password;
   try {
     const { sessions, history, watch } = await fetchSessions(password);
+    setLiveKeys(sessions);
     if (sessions.some((x) => !videoMap.has(x.video_id))) await refreshVideos(false);
     renderSessions(sessions);
     lastHistory = history;
@@ -1629,6 +1687,19 @@ function putToR2(url, blob, contentType, onProgress) {
 // Mengembalikan null kalau gagal -- thumbnail itu opsional. Untuk URL R2,
 // canvas hanya boleh dibaca kalau bucket R2 mengizinkan CORS GET dari
 // situs ini (lihat pengaturan CORS bucket).
+// Frame yang hampir hitam semua = decode gagal / frame belum siap (bukan isi video).
+function isMostlyBlack(canvas) {
+  const s = document.createElement("canvas");
+  s.width = 16;
+  s.height = 16;
+  const c = s.getContext("2d");
+  c.drawImage(canvas, 0, 0, 16, 16);
+  const d = c.getImageData(0, 0, 16, 16).data;
+  let sum = 0;
+  for (let i = 0; i < d.length; i += 4) sum += d[i] * 0.299 + d[i + 1] * 0.587 + d[i + 2] * 0.114;
+  return sum / (d.length / 4) < 12;
+}
+
 function captureFrame(src, { cors, revoke }) {
   return new Promise((resolve) => {
     const v = document.createElement("video");
@@ -1638,6 +1709,9 @@ function captureFrame(src, { cors, revoke }) {
     v.preload = "metadata";
 
     let finished = false;
+    let times = [];
+    let idx = 0;
+    let pendingDraw = false;
     const finish = (blob) => {
       if (finished) return;
       finished = true;
@@ -1647,25 +1721,56 @@ function captureFrame(src, { cors, revoke }) {
       v.load();
       resolve(blob);
     };
-    const timer = setTimeout(() => finish(null), 20000);
+    const timer = setTimeout(() => finish(null), 30000);
 
-    v.addEventListener("error", () => finish(null));
-    v.addEventListener("loadedmetadata", () => {
-      v.currentTime = Math.min(1, (v.duration || 1) / 2);
-    });
-    v.addEventListener("seeked", () => {
+    // Gambar hanya setelah seek SELESAI dan frame benar-benar tersedia
+    // (readyState >= 2). Menggambar terlalu cepat = thumbnail hitam di Safari/iOS.
+    const tryDraw = () => {
+      if (finished || !pendingDraw || v.seeking || v.readyState < 2) return;
+      pendingDraw = false;
       try {
-        const maxSide = 480;
-        const scale = Math.min(1, maxSide / Math.max(v.videoWidth, v.videoHeight));
+        const w = v.videoWidth;
+        const hgt = v.videoHeight;
+        if (!w || !hgt) return finish(null); // tanpa dimensi -> jangan upload JPEG 1x1
+        const scale = Math.min(1, 480 / Math.max(w, hgt));
         const canvas = document.createElement("canvas");
-        canvas.width = Math.max(1, Math.round(v.videoWidth * scale));
-        canvas.height = Math.max(1, Math.round(v.videoHeight * scale));
+        canvas.width = Math.max(1, Math.round(w * scale));
+        canvas.height = Math.max(1, Math.round(hgt * scale));
         canvas.getContext("2d").drawImage(v, 0, 0, canvas.width, canvas.height);
+        if (isMostlyBlack(canvas)) return seekNext(); // coba posisi lain
         canvas.toBlob((b) => finish(b), "image/jpeg", 0.8);
       } catch {
         finish(null);
       }
+    };
+
+    const seekNext = () => {
+      if (idx >= times.length) return finish(null);
+      const t = times[idx++];
+      pendingDraw = true;
+      if (Math.abs(v.currentTime - t) < 0.01) {
+        tryDraw(); // sudah di posisi itu, event seeked tidak akan muncul
+        return;
+      }
+      try {
+        v.currentTime = t;
+      } catch {
+        finish(null);
+      }
+    };
+
+    v.addEventListener("error", () => finish(null));
+    v.addEventListener("loadedmetadata", () => {
+      if (!v.videoWidth || !v.videoHeight) return finish(null); // mis. file audio saja
+      const d = isFinite(v.duration) && v.duration > 0 ? v.duration : 0;
+      times = d
+        ? [...new Set([Math.min(1, d / 2), d * 0.25, d * 0.5].map((x) => Math.round(x * 100) / 100))]
+        : [0];
+      seekNext();
     });
+    v.addEventListener("seeked", tryDraw);
+    v.addEventListener("loadeddata", tryDraw);
+    v.addEventListener("canplay", tryDraw);
     v.src = src;
   });
 }
@@ -1789,11 +1894,25 @@ function renderManageList() {
   videoListCache.forEach((v) => {
     const li = document.createElement("li");
 
-    const thumb = document.createElement("img");
-    thumb.className = "m-thumb";
-    thumb.alt = "";
-    thumb.loading = "lazy";
-    if (v.thumbnailLink) thumb.src = v.thumbnailLink;
+    const makePlaceholder = () => {
+      const d = document.createElement("div");
+      d.className = "m-thumb m-thumb-empty";
+      return d;
+    };
+    let thumb;
+    if (v.thumbnailLink) {
+      thumb = document.createElement("img");
+      thumb.className = "m-thumb";
+      thumb.alt = "";
+      thumb.loading = "lazy";
+      thumb.addEventListener("error", () => thumb.replaceWith(makePlaceholder()));
+      thumb.addEventListener("load", () => {
+        if (thumb.naturalWidth < 8 || thumb.naturalHeight < 8) thumb.replaceWith(makePlaceholder());
+      });
+      thumb.src = v.thumbnailLink;
+    } else {
+      thumb = makePlaceholder();
+    }
 
     const info = document.createElement("div");
     info.className = "m-info";
@@ -1821,8 +1940,31 @@ function renderManageList() {
 // video dari R2, mengambil satu frame, meng-upload JPG-nya ke R2, lalu server
 // memasangnya ke baris video (action "set_thumb"). Butuh CORS GET dari situs
 // ini di bucket R2.
+function thumbIsBroken(url) {
+  return new Promise((resolve) => {
+    const img = new Image();
+    img.onload = () => resolve(img.naturalWidth < 8 || img.naturalHeight < 8);
+    img.onerror = () => resolve(true);
+    img.src = url;
+  });
+}
+
+// Video yang perlu dibuatkan thumbnail: yang belum punya, ATAU yang thumbnail-nya
+// rusak (file hilang dari R2 / gambar 1x1 hasil capture gagal sebelumnya).
+async function findThumbTodo() {
+  const todo = [];
+  const withThumb = [];
+  videoListCache.forEach((v) => (v.thumbnailLink ? withThumb : todo).push(v));
+  for (let i = 0; i < withThumb.length; i += 6) {
+    const chunk = withThumb.slice(i, i + 6);
+    const broken = await Promise.all(chunk.map((v) => thumbIsBroken(v.thumbnailLink)));
+    chunk.forEach((v, j) => { if (broken[j]) todo.push(v); });
+  }
+  return todo;
+}
+
 async function backfillThumbnails(onProgress) {
-  const todo = videoListCache.filter((v) => !v.thumbnailLink);
+  const todo = await findThumbTodo();
   let ok = 0;
   let fail = 0;
   for (let i = 0; i < todo.length; i++) {

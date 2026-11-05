@@ -386,6 +386,23 @@ const VIEWER_SESSION_ID = (function () {
   return id;
 })();
 
+// ID pengunjung PERSISTEN (localStorage): sama di semua tab / kunjungan ulang di
+// browser yang sama. session_id (sessionStorage) tetap per-tab, jadi satu orang
+// dengan 3 tab = 3 session tapi 1 visitor. Dipakai admin untuk mengelompokkan.
+const VIEWER_ID = (function () {
+  const key = "feed:visitor-id";
+  try {
+    let id = localStorage.getItem(key);
+    if (!id) {
+      id = (crypto.randomUUID ? crypto.randomUUID() : `${Date.now()}-${Math.random()}`);
+      localStorage.setItem(key, id);
+    }
+    return id;
+  } catch {
+    return VIEWER_SESSION_ID; // storage diblokir (mode privat ketat) -> pakai session id
+  }
+})();
+
 // ---------- Riwayat masuk/keluar pengunjung (untuk halaman admin) ----------
 // Beda dengan heartbeat di atas (yang cuma jalan saat video diputar),
 // log-visit/log-leave mencatat SETIAP pengunjung yang buka halaman ini,
@@ -397,7 +414,7 @@ async function logVisit() {
     await fetch(`${SUPABASE_FUNCTIONS_URL}/log-visit`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ session_id: VIEWER_SESSION_ID }),
+      body: JSON.stringify({ session_id: VIEWER_SESSION_ID, visitor_id: VIEWER_ID }),
     });
   } catch {
     // Gagal sekali tidak masalah, dicoba lagi di ping berikutnya.
@@ -409,7 +426,7 @@ function logLeave() {
   // langsung ditutup / halaman di-refresh, karena browser tidak akan
   // membatalkannya seperti request fetch yang sedang berjalan.
   try {
-    const payload = JSON.stringify({ session_id: VIEWER_SESSION_ID });
+    const payload = JSON.stringify({ session_id: VIEWER_SESSION_ID, visitor_id: VIEWER_ID });
     navigator.sendBeacon(
       `${SUPABASE_FUNCTIONS_URL}/log-leave`,
       new Blob([payload], { type: "text/plain;charset=UTF-8" })
@@ -437,24 +454,73 @@ window.addEventListener("beforeunload", logLeave);
 let heartbeatTimer = null;
 let currentFile = null;
 
+// Statistik tonton dihitung di browser: hanya detik yang BENAR-BENAR diputar
+// (selisih posisi kecil saat playing). Pause tidak menambah, dan loncat/seek
+// ke ujung video tidak dihitung sebagai "sudah ditonton sampai situ".
+let statWatched = 0;
+let statMaxPlayed = 0;
+let statLastT = null;
+
+function resetWatchStats() {
+  statWatched = 0;
+  statMaxPlayed = 0;
+  statLastT = null;
+}
+
+playerEl.addEventListener("timeupdate", () => {
+  const t = playerEl.currentTime;
+  if (!playerEl.paused && !playerEl.seeking && statLastT !== null) {
+    const d = t - statLastT;
+    if (d > 0 && d < 2) {
+      statWatched += d;
+      if (t > statMaxPlayed) statMaxPlayed = t;
+    }
+  }
+  statLastT = t;
+});
+playerEl.addEventListener("seeked", () => { statLastT = playerEl.currentTime; });
+
+function heartbeatBody() {
+  if (!currentFile || !playerEl.duration) return null;
+  return JSON.stringify({
+    session_id: VIEWER_SESSION_ID,
+    visitor_id: VIEWER_ID,
+    video_id: currentFile.id,
+    video_name: prettifyCaption(currentFile.name),
+    current_time_sec: playerEl.currentTime,
+    duration_sec: playerEl.duration,
+    thumbnail_url: currentFile.thumbnailLink || null,
+    playing: !playerEl.paused && !playerEl.ended,
+    client_watched_sec: Math.round(statWatched * 10) / 10,
+    client_max_played_sec: Math.round(statMaxPlayed * 10) / 10,
+  });
+}
+
 async function sendHeartbeat() {
-  if (!currentFile || !playerEl.duration) return;
+  const body = heartbeatBody();
+  if (!body) return;
   try {
     await fetch(`${SUPABASE_FUNCTIONS_URL}/viewer-heartbeat`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        session_id: VIEWER_SESSION_ID,
-        video_id: currentFile.id,
-        video_name: prettifyCaption(currentFile.name),
-        current_time_sec: playerEl.currentTime,
-        duration_sec: playerEl.duration,
-        thumbnail_url: currentFile.thumbnailLink || null,
-      }),
+      body,
+      keepalive: true, // tetap terkirim walau fullview ditutup / tab pindah
     });
   } catch {
     // Gagal kirim satu kali tidak masalah, dicoba lagi di interval berikutnya.
   }
+}
+
+// Untuk pagehide: sendBeacon satu-satunya yang andal saat halaman ditutup.
+function sendHeartbeatBeacon() {
+  const body = heartbeatBody();
+  if (!body) return;
+  try {
+    navigator.sendBeacon(
+      `${SUPABASE_FUNCTIONS_URL}/viewer-heartbeat`,
+      new Blob([body], { type: "text/plain;charset=UTF-8" })
+    );
+  } catch {}
 }
 
 function startHeartbeat() {
@@ -479,9 +545,45 @@ function stopHeartbeat() {
 // Dulu heartbeat berhenti begitu di-pause, jadi entry-nya langsung hilang
 // dari daftar admin walau pengunjungnya masih ada di halaman -- itu yang
 // diperbaiki di sini.
+// Kirim satu heartbeat TERAKHIR sebelum berhenti, supaya posisi akhir (mis.
+// 100% saat video tamat) tercatat -- dulu bisa tertinggal sampai 4 detik.
+function finishHeartbeat() {
+  sendHeartbeat();
+  stopHeartbeat();
+}
+
 playerEl.addEventListener("play", startHeartbeat);
-playerEl.addEventListener("ended", stopHeartbeat);
-window.addEventListener("pagehide", stopHeartbeat);
+playerEl.addEventListener("ended", finishHeartbeat);
+
+// preload="none": saat 'play' pertama kali, duration masih NaN sehingga
+// heartbeat pertama dilewati. Kirim ulang begitu metadata siap (setTimeout 0
+// supaya posisi resume sudah terpasang), jadi tontonan singkat tetap tercatat.
+playerEl.addEventListener("loadedmetadata", () => {
+  if (currentFile && !playerEl.paused) setTimeout(sendHeartbeat, 0);
+});
+
+window.addEventListener("pagehide", () => {
+  sendHeartbeatBeacon();
+  stopHeartbeat();
+});
+
+// Halaman dikembalikan dari bfcache / tab kembali aktif: pagehide tadi sudah
+// mematikan heartbeat, jadi nyalakan lagi kalau fullview masih terbuka.
+function resumeHeartbeatIfNeeded() {
+  if (playerOpen && currentFile && !playerEl.ended && !heartbeatTimer) startHeartbeat();
+}
+window.addEventListener("pageshow", (e) => {
+  if (e.persisted) {
+    logVisit();
+    resumeHeartbeatIfNeeded();
+  }
+});
+document.addEventListener("visibilitychange", () => {
+  if (document.visibilityState === "visible") {
+    logVisit();
+    resumeHeartbeatIfNeeded();
+  }
+});
 
 // ---------- Daftar video ----------
 
@@ -510,7 +612,7 @@ function hidePlayer() {
   playerEl.pause();
   // Tutup = pengunjung tidak lagi "sedang menonton": heartbeat berhenti,
   // jadi di admin entry-nya hilang begitu masa kedaluwarsanya lewat.
-  stopHeartbeat();
+  finishHeartbeat();
   if (document.fullscreenElement) document.exitFullscreen().catch(() => {});
   playerWrap.classList.add("hidden");
   document.body.classList.remove("no-scroll");
@@ -541,6 +643,7 @@ function playVideo(file, itemEl) {
   currentFile = file;
   playerTitleEl.textContent = prettifyCaption(file.name);
   if (!sameVideo) {
+    resetWatchStats();
     playerEl.src = videoSrc(file);
   } else if (playerEl.ended) {
     playerEl.currentTime = 0;
@@ -562,9 +665,9 @@ function buildListItem(file) {
   const spinner = document.createElement("div");
   spinner.className = "thumb-spinner";
 
-  const errorEl = document.createElement("div");
-  errorEl.className = "thumb-error hidden";
-  errorEl.textContent = "Gagal memuat thumbnail";
+  // Latar buram untuk thumbnail vertikal (lihat .thumb-wrap.portrait di style.css)
+  const thumbBg = document.createElement("div");
+  thumbBg.className = "thumb-bg";
 
   const thumb = document.createElement("img");
   thumb.className = "thumb";
@@ -573,30 +676,42 @@ function buildListItem(file) {
   thumb.alt = "";
   thumb.draggable = false;
 
+  const markNoThumb = () => {
+    spinner.classList.add("hidden");
+    thumbWrap.classList.add("no-thumb");
+  };
+  const markLoaded = () => {
+    spinner.classList.add("hidden");
+    // Gambar "berhasil" dimuat tapi ukurannya nyaris 0 (mis. JPEG 1x1 hasil
+    // capture gagal) -> perlakukan sebagai tidak ada thumbnail.
+    if (thumb.naturalWidth < 8 || thumb.naturalHeight < 8) {
+      markNoThumb();
+      return;
+    }
+    // Video vertikal: jangan dipotong jadi strip tengah 16:9.
+    if (thumb.naturalHeight > thumb.naturalWidth * 1.05) thumbWrap.classList.add("portrait");
+  };
+
   if (file.thumbnailLink) {
-    thumb.src = thumbnailUrl(file.thumbnailLink);
-    // Spinner hilang begitu gambar sukses dimuat...
-    thumb.addEventListener("load", () => {
-      spinner.classList.add("hidden");
-    });
-    // ...atau diganti keterangan error kalau gagal (link mati, file
-    // thumbnail sudah dihapus dari R2, dll).
-    thumb.addEventListener("error", () => {
-      spinner.classList.add("hidden");
-      thumbWrap.classList.add("no-thumb");
-    });
+    const url = thumbnailUrl(file.thumbnailLink);
+    thumbBg.style.backgroundImage = `url("${url.replace(/"/g, "%22")}")`;
+    // Listener dipasang SEBELUM src, dan dicek ulang untuk gambar yang sudah
+    // ada di cache (supaya spinner tidak menggantung).
+    thumb.addEventListener("load", markLoaded);
+    thumb.addEventListener("error", markNoThumb);
+    thumb.src = url;
+    if (thumb.complete && thumb.naturalWidth > 0) markLoaded();
   } else {
     // Video ini tidak punya thumbnail (mis. ditambahkan lewat link URL) --
     // bukan error, cuma memang tidak ada pratinjaunya.
-    spinner.classList.add("hidden");
     thumb.classList.add("no-thumb");
-    thumbWrap.classList.add("no-thumb");
+    markNoThumb();
   }
 
   thumb.addEventListener("dragstart", (e) => e.preventDefault());
   thumb.addEventListener("contextmenu", (e) => e.preventDefault());
 
-  thumbWrap.append(thumb, spinner, errorEl);
+  thumbWrap.append(thumbBg, thumb, spinner);
   const cap = document.createElement("div");
   cap.className = "card-title";
   cap.textContent = prettifyCaption(file.name);
@@ -622,6 +737,12 @@ async function init() {
   showStatus("loading");
   try {
     const files = await fetchVideoList();
+    if (typeof SHUFFLE_FEED !== "undefined" && SHUFFLE_FEED) {
+      for (let i = files.length - 1; i > 0; i--) {
+        const j = Math.floor(Math.random() * (i + 1));
+        [files[i], files[j]] = [files[j], files[i]];
+      }
+    }
     if (files.length === 0) {
       showStatus("empty");
       return;
