@@ -1671,16 +1671,76 @@ function putToR2(url, blob, contentType, onProgress) {
     const xhr = new XMLHttpRequest();
     xhr.open("PUT", url);
     xhr.setRequestHeader("Content-Type", contentType);
+    let sent = 0; // byte yang sempat terkirim, untuk diagnosa kalau gagal
     xhr.upload.onprogress = (e) => {
+      sent = e.loaded;
       if (e.lengthComputable && onProgress) onProgress(e.loaded / e.total);
     };
     xhr.onload = () => {
       if (xhr.status >= 200 && xhr.status < 300) resolve();
       else reject(new Error(`Upload ke R2 gagal (HTTP ${xhr.status}).`));
     };
-    xhr.onerror = () => reject(new Error("Upload ke R2 gagal. Cek pengaturan CORS bucket R2 dan koneksi internet."));
+    xhr.onerror = () => {
+      const err = new Error("Upload ke R2 gagal (koneksi ditolak atau terputus).");
+      err.network = true;
+      err.sent = sent;
+      reject(err);
+    };
     xhr.send(blob);
   });
+}
+
+// Android kadang memberi file yang tidak bisa dibaca lagi (mis. dipilih dari
+// Galeri/cloud, atau file berubah setelah dipilih). Gejalanya sama dengan
+// error jaringan, jadi dicek terpisah.
+async function fileReadable(file) {
+  try {
+    await file.slice(0, 1).arrayBuffer();
+    await file.slice(Math.max(0, file.size - 1)).arrayBuffer();
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+// Kirim 1 byte ke folder thumbs/ untuk membedakan masalah CORS/jaringan dari
+// masalah di file videonya.
+async function canPutToR2() {
+  try {
+    const t = await adminVideosApi({ action: "presign", kind: "thumb" });
+    await putToR2(t.upload_url, new Blob(["0"]), "image/jpeg");
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+const UPLOAD_ATTEMPTS = 3;
+
+// Upload video dengan coba ulang otomatis; kalau tetap gagal, jelaskan sebabnya.
+async function uploadWithRetry(url, file, contentType) {
+  const unreadable = "File tidak bisa dibaca HP. Pilih ulang lewat File Manager (bukan Galeri/Drive), lalu upload lagi.";
+  if (!(await fileReadable(file))) throw new Error(unreadable);
+  let furthest = 0;
+  for (let n = 1; n <= UPLOAD_ATTEMPTS; n++) {
+    try {
+      await putToR2(url, file, contentType, (p) => {
+        setUploadStatus(`Mengupload… ${Math.round(p * 100)}%${n > 1 ? ` (percobaan ${n})` : ""}`, p * 0.95);
+      });
+      return;
+    } catch (err) {
+      if (!err.network) throw err; // R2 menjawab dengan kode error
+      furthest = Math.max(furthest, err.sent / file.size);
+      if (n === UPLOAD_ATTEMPTS) break;
+      setUploadStatus(`Koneksi terputus, mencoba lagi (${n + 1}/${UPLOAD_ATTEMPTS})…`);
+      await new Promise((r) => setTimeout(r, 3000 * n));
+    }
+  }
+  if (!(await fileReadable(file))) throw new Error(unreadable);
+  if (await canPutToR2()) {
+    throw new Error(`Upload terputus di ${Math.round(furthest * 100)}%. R2 bisa dijangkau, jadi kemungkinan sinyal tidak stabil. Coba pakai Wi-Fi, atau pilih ulang file lewat File Manager.`);
+  }
+  throw new Error(`R2 menolak atau tidak bisa dijangkau dari browser. Cek internet, lalu CORS bucket: izinkan ${location.origin} dengan method PUT dan header content-type.`);
 }
 
 // Ambil satu frame dari sebuah video (file lokal ATAU URL R2) jadi JPEG kecil.
@@ -1818,9 +1878,7 @@ async function uploadVideo() {
       filename: file.name,
     });
 
-    await putToR2(upload_url, file, contentType, (p) => {
-      setUploadStatus(`Mengupload… ${Math.round(p * 100)}%`, p * 0.95);
-    });
+    await uploadWithRetry(upload_url, file, contentType);
 
     let thumbKey = null;
     if (thumbBlob) {
@@ -1842,7 +1900,7 @@ async function uploadVideo() {
     mTitle.value = "";
     await refreshVideos(true);
   } catch (err) {
-    setUploadStatus(err.message || "Upload gagal.", 0, true);
+    setUploadStatus(err.message || "Upload gagal.", undefined, true);
   } finally {
     mUploadBtn.disabled = false;
     mFile.disabled = false;
