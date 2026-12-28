@@ -1815,6 +1815,7 @@ async function uploadVideo() {
       action: "presign",
       kind: "video",
       content_type: contentType,
+      filename: file.name,
     });
 
     await putToR2(upload_url, file, contentType, (p) => {
@@ -1825,7 +1826,7 @@ async function uploadVideo() {
     if (thumbBlob) {
       setUploadStatus("Mengupload thumbnail…", 0.97);
       try {
-        const t = await adminVideosApi({ action: "presign", kind: "thumb", content_type: "image/jpeg" });
+        const t = await adminVideosApi({ action: "presign", kind: "thumb", video_key: key });
         await putToR2(t.upload_url, thumbBlob, "image/jpeg");
         thumbKey = t.key;
       } catch {
@@ -1973,7 +1974,7 @@ async function backfillThumbnails(onProgress) {
     try {
       const blob = await captureFrame(v.url, { cors: true, revoke: false });
       if (!blob) throw new Error("frame gagal diambil");
-      const t = await adminVideosApi({ action: "presign", kind: "thumb", content_type: "image/jpeg" });
+      const t = await adminVideosApi({ action: "presign", kind: "thumb", id: v.id });
       await putToR2(t.upload_url, blob, "image/jpeg");
       await adminVideosApi({ action: "set_thumb", id: v.id, thumb_key: t.key });
       ok++;
